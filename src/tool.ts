@@ -155,7 +155,8 @@ export function inputJsonSchema(schema: z.ZodType): Record<string, unknown> {
 function toJson(schema: z.ZodType): Record<string, unknown> {
   // Zod 4 ships its own converter. Strip the $schema marker, close every object, and drop the safe-integer
   // bounds it adds to .int(), so the output keeps the shape clients saw under zod 3.
-  const { $schema: _marker, ...out } = z.toJSONSchema(schema, { io: 'input', unrepresentable: 'throw' }) as Record<string, unknown>;
+  const out = { ...(z.toJSONSchema(schema, { io: 'input', unrepresentable: 'throw' }) as Record<string, unknown>) };
+  delete out.$schema;
   return normalize(out);
 }
 
