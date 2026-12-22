@@ -148,64 +148,30 @@ export async function callTool(
  * `tools/list` answer. It covers the zod shapes the lab tools use and throws on any other,
  * so a new shape fails a test instead of shipping a wrong schema.
  */
-export function inputJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
+export function inputJsonSchema(schema: z.ZodType): Record<string, unknown> {
   return toJson(schema);
 }
 
-function toJson(schema: z.ZodTypeAny): Record<string, unknown> {
-  const withDescription = (out: Record<string, unknown>) =>
-    schema.description ? { ...out, description: schema.description } : out;
+function toJson(schema: z.ZodType): Record<string, unknown> {
+  // Zod 4 ships its own converter. Strip the $schema marker, close every object, and drop the safe-integer
+  // bounds it adds to .int(), so the output keeps the shape clients saw under zod 3.
+  const { $schema: _marker, ...out } = z.toJSONSchema(schema, { io: 'input', unrepresentable: 'throw' }) as Record<string, unknown>;
+  return normalize(out);
+}
 
-  if (schema instanceof z.ZodOptional || schema instanceof z.ZodDefault) {
-    const inner = toJson(schema._def.innerType);
-    const def = schema instanceof z.ZodDefault ? { default: schema._def.defaultValue() } : {};
-    return { ...inner, ...def, ...(schema.description ? { description: schema.description } : {}) };
+function normalize(node: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...node };
+  if (out.type === 'integer') {
+    if (out.minimum === Number.MIN_SAFE_INTEGER) delete out.minimum;
+    if (out.maximum === Number.MAX_SAFE_INTEGER) delete out.maximum;
   }
-  if (schema instanceof z.ZodObject) {
-    const shape = schema.shape as Record<string, z.ZodTypeAny>;
-    const properties: Record<string, unknown> = {};
-    const required: string[] = [];
-    for (const [key, value] of Object.entries(shape)) {
-      properties[key] = toJson(value);
-      if (!value.isOptional()) required.push(key);
-    }
-    return withDescription({
-      type: 'object',
-      properties,
-      ...(required.length ? { required } : {}),
-      additionalProperties: false,
-    });
+  if (out.type === 'object') {
+    out.additionalProperties = false;
+    const props = (out.properties ?? {}) as Record<string, Record<string, unknown>>;
+    out.properties = Object.fromEntries(Object.entries(props).map(([k, v]) => [k, normalize(v)]));
   }
-  if (schema instanceof z.ZodString) {
-    const out: Record<string, unknown> = { type: 'string' };
-    for (const check of schema._def.checks) {
-      if (check.kind === 'min') out.minLength = check.value;
-      if (check.kind === 'max') out.maxLength = check.value;
-      if (check.kind === 'regex') out.pattern = check.regex.source;
-    }
-    return withDescription(out);
-  }
-  if (schema instanceof z.ZodNumber) {
-    const out: Record<string, unknown> = { type: schema.isInt ? 'integer' : 'number' };
-    for (const check of schema._def.checks) {
-      if (check.kind === 'min') out.minimum = check.value;
-      if (check.kind === 'max') out.maximum = check.value;
-    }
-    return withDescription(out);
-  }
-  if (schema instanceof z.ZodBoolean) {
-    return withDescription({ type: 'boolean' });
-  }
-  if (schema instanceof z.ZodArray) {
-    const out: Record<string, unknown> = { type: 'array', items: toJson(schema._def.type) };
-    if (schema._def.minLength) out.minItems = schema._def.minLength.value;
-    if (schema._def.maxLength) out.maxItems = schema._def.maxLength.value;
-    return withDescription(out);
-  }
-  if (schema instanceof z.ZodEnum) {
-    return withDescription({ type: 'string', enum: [...schema.options] });
-  }
-  throw new Error(`inputJsonSchema: unsupported zod type ${schema.constructor.name}`);
+  if (out.type === 'array' && out.items) out.items = normalize(out.items as Record<string, unknown>);
+  return out;
 }
 
 /** fetch with a deadline. fetch has no default timeout, so a stalled source would hang a call. */
