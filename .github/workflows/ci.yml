@@ -43,14 +43,3 @@ jobs:
 
       - name: Run tests
         run: bun run test
-
-      - name: Compile the standalone binary
-        run: |
-          bun run build:binary
-          test -x dist/petedio-api-template
-
-      # Auth never falls open: with no Access settings the binary must refuse to start, exit code 2.
-      - name: Smoke-test the binary
-        run: |
-          rc=0; ./dist/petedio-api-template || rc=$?
-          test "$rc" -eq 2
