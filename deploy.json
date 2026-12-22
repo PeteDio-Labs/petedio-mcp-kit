@@ -1,0 +1,6 @@
+{
+  "service": "",
+  "playbook": "services/configure-SERVICE.yml",
+  "binary": "dist/SERVICE",
+  "secrets": []
+}

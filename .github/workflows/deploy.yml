@@ -1,0 +1,224 @@
+# CD: deploy on merge to the service's LXC. Dormant until deploy.json names a service.
+#
+# On push to main, the gate job reads deploy.json. With "service" empty it stops, so a repo made
+# from this template runs nothing until you fill the file in. With a service named, the self-hosted
+# runner tests the code, compiles the Linux binary and runs petedio-iac's playbook against the host.
+# Credentials come from Vault through GitHub OIDC (role deploy-<service>) and a 30-minute SSH
+# certificate for the deploy-<service> principal. Secrets reach Ansible as an -e @file, never on argv.
+#
+# Fill deploy.json from the block that scripts/new-service.py --cd prints and writes into the
+# service's runbook in petedio-iac. The iac side must exist first: the access/ssh-ca-<service>-<vmid>
+# play applied, the deploy-<service> Vault identity applied, and the seed run once. Without the role
+# the Vault login answers 403.
+#
+# Runs ONLY on push to main and on a dispatch of main, never on a pull request (PET-407).
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.event.repository.name }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    # GitHub-hosted: it reads a file in this repo and holds no credential.
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    outputs:
+      service: ${{ steps.cfg.outputs.service }}
+      playbook: ${{ steps.cfg.outputs.playbook }}
+      binary: ${{ steps.cfg.outputs.binary }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Read deploy.json
+        id: cfg
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          cfg = json.load(open("deploy.json"))
+          out = open(os.environ["GITHUB_OUTPUT"], "a")
+          service = cfg.get("service", "")
+          if not service:
+              print("::notice title=deploy::deploy.json names no service, so nothing deploys. Fill it in when the iac side exists.")
+              print("deploy.json: service empty; examined 1 file, deploying nothing")
+              out.write("service=\n")
+              sys.exit(0)
+          # Each value lands in a shell, a path or a Vault role name, so each is matched against a closed pattern.
+          rules = {
+              "service": r"[a-z][a-z0-9]*(-[a-z0-9]+)*",
+              "playbook": r"services/configure-[a-z0-9-]+\.yml",
+              "binary": r"dist/[a-z0-9-]+",
+          }
+          if cfg.get("playbook") != f"services/configure-{service}.yml" or cfg.get("binary") != f"dist/{service}":
+              print("::error title=deploy::playbook must be services/configure-<service>.yml and binary dist/<service>")
+              sys.exit(1)
+          for key, pat in rules.items():
+              if not re.fullmatch(pat, cfg.get(key, "")):
+                  print(f"::error title=deploy::deploy.json {key} does not match {pat}")
+                  sys.exit(1)
+          if len(f"deploy-{service}") >= 32:
+              print("::error title=deploy::deploy-<service> reaches 32 characters, which the lab log masker hides")
+              sys.exit(1)
+          for item in cfg.get("secrets", []):
+              if not (re.fullmatch(r"(services|db)/[a-z0-9_/-]+", item.get("path", ""))
+                      and re.fullmatch(r"[a-z][a-z0-9_]*", item.get("field", ""))
+                      and item.get("var", "").startswith(service.replace("-", "_") + "_")
+                      and re.fullmatch(r"[a-z][a-z0-9_]*", item.get("var", ""))):
+                  print("::error title=deploy::a deploy.json secret needs path (services/ or db/), a field, and a var that starts with <service>_ in snake case")
+                  sys.exit(1)
+          for key in ("service", "playbook", "binary"):
+              out.write(f"{key}={cfg[key]}\n")
+          print(f"deploy.json: service {service}; {len(cfg.get('secrets', []))} secret(s) to read")
+          PY
+
+  deploy:
+    needs: gate
+    if: needs.gate.outputs.service != ''
+    runs-on: [self-hosted, linux, x64, homelab]
+    # The Vault login needs the OIDC token. Only this job gets it.
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SERVICE: ${{ needs.gate.outputs.service }}
+      PLAYBOOK: ${{ needs.gate.outputs.playbook }}
+      BINARY: ${{ needs.gate.outputs.binary }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: app
+          persist-credentials: false
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          repository: PeteDio-Labs/petedio-iac
+          path: iac
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+
+      - name: Test, then compile the standalone binary
+        working-directory: app
+        run: |
+          bun install --frozen-lockfile
+          bun test
+          bun run build:binary
+          test -x "$BINARY"
+          file -b "$BINARY" | grep -q '^ELF 64-bit.*x86-64' \
+            || { echo "::error title=deploy::$BINARY is not a Linux x86-64 binary"; exit 1; }
+
+      - name: Encode the Vault CA
+        id: vault_ca
+        run: echo "b64=$(base64 -w0 iac/environments/homelab/vault-ca.crt)" >> "$GITHUB_OUTPUT"
+
+      # The mount is jwt-github and the audience must be set, or the login answers a bare 403.
+      - name: Mint a Vault token from the GitHub OIDC identity
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4.0.0
+        with:
+          url: https://192.168.50.223:8200
+          method: jwt
+          path: jwt-github
+          role: deploy-${{ needs.gate.outputs.service }}
+          jwtGithubAudience: https://github.com/PeteDio-Labs
+          tlsSkipVerify: false
+          caCertificate: ${{ steps.vault_ca.outputs.b64 }}
+          exportToken: true
+
+      - name: Stage the extra vars as a file, never as arguments
+        run: |
+          umask 077
+          python3 - <<'PY'
+          import json, os, ssl, sys, urllib.request
+
+          ctx = ssl.create_default_context(cafile=os.environ["VAULT_CA"])
+          cfg = json.load(open("app/deploy.json"))
+          extra = {
+              os.environ["SERVICE"].replace("-", "_") + "_binary_src": "/src/" + os.environ["BINARY"],
+              "ansible_ssh_private_key_file": "/key",
+          }
+          cache = {}
+          for item in cfg.get("secrets", []):
+              if item["path"] not in cache:
+                  req = urllib.request.Request(
+                      "https://192.168.50.223:8200/v1/kv/data/" + item["path"],
+                      headers={"X-Vault-Token": os.environ["VAULT_TOKEN"]},
+                  )
+                  cache[item["path"]] = json.load(urllib.request.urlopen(req, context=ctx, timeout=30))["data"]["data"]
+              value = cache[item["path"]].get(item["field"], "")
+              if not value:
+                  print(f"::error title=deploy::kv/{item['path']} has no {item['field']}. Run the service's seed script.")
+                  sys.exit(1)
+              for line in value.splitlines():
+                  if line.strip():
+                      print(f"::add-mask::{line}")
+              extra[item["var"]] = value
+          json.dump(extra, open(os.environ["OUT"], "w"))
+          print(f"staged {len(extra)} extra vars, {len(cfg.get('secrets', []))} of them from Vault")
+          PY
+        env:
+          OUT: ${{ runner.temp }}/extra.json
+          VAULT_CA: ${{ github.workspace }}/iac/environments/homelab/vault-ca.crt
+
+      - name: Sign a deploy SSH certificate
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/lxc_ssh_key"
+          principal="deploy-$SERVICE"
+          ssh-keygen -q -t ed25519 -N '' -C "$principal" -f "$key"
+          python3 -c 'import json,sys; print(json.dumps({"public_key": open(sys.argv[1]).read().strip()}))' "$key.pub" > "$RUNNER_TEMP/sign.json"
+          printf 'X-Vault-Token: %s\n' "$VAULT_TOKEN" > "$RUNNER_TEMP/vault.hdr"
+          if ! curl -sS --fail-with-body --cacert "$VAULT_CA" -m 15 -H @"$RUNNER_TEMP/vault.hdr" \
+              -X POST --data @"$RUNNER_TEMP/sign.json" \
+              "https://192.168.50.223:8200/v1/ssh-client-signer/sign/$principal" > "$RUNNER_TEMP/signed.json"; then
+            echo "::error title=deploy::Vault refused to sign the key: $(head -c 300 "$RUNNER_TEMP/signed.json")"
+            exit 1
+          fi
+          python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["signed_key"].strip())' \
+            "$RUNNER_TEMP/signed.json" > "$key-cert.pub"
+          ssh-keygen -L -f "$key-cert.pub" | grep -q "^ *$principal\$" \
+            || { echo "::error title=deploy::the certificate does not name the $principal principal"; exit 1; }
+          curl -sS --fail --cacert "$VAULT_CA" -m 10 -o /dev/null -H @"$RUNNER_TEMP/vault.hdr" \
+            -X POST https://192.168.50.223:8200/v1/auth/token/revoke-self \
+            || echo "::warning title=deploy::could not revoke the Vault token; it expires with its TTL"
+          rm -f "$RUNNER_TEMP/vault.hdr" "$RUNNER_TEMP/sign.json" "$RUNNER_TEMP/signed.json"
+        env:
+          VAULT_CA: ${{ github.workspace }}/iac/environments/homelab/vault-ca.crt
+
+      # The image is pinned by digest and every Python package by version and hash (deploy-requirements.txt, made
+      # with pip-compile --generate-hashes from ansible==13.8.0): the `ansible` package bundles
+      # community.general and ansible.posix, so no collection download runs while the deploy key is mounted.
+      # openssh-client comes from Debian's signed archive and is not pinned: that is the one open
+      # input. Raise a pin in a reviewed PR. ansible-playbook exits 0 when no host matches, so a guard fails the deploy instead.
+      - name: Deploy
+        run: |
+          docker run --rm --network host \
+            -v "$PWD/iac:/iac:ro" \
+            -v "$PWD/app:/src:ro" \
+            -v "$RUNNER_TEMP/lxc_ssh_key:/key:ro" \
+            -v "$RUNNER_TEMP/lxc_ssh_key-cert.pub:/key-cert.pub:ro" \
+            -v "$RUNNER_TEMP/extra.json:/extra.json:ro" \
+            -w /iac/ansible \
+            -e ANSIBLE_HOST_KEY_CHECKING=False \
+            -e PLAYBOOK="$PLAYBOOK" \
+            python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b sh -c '
+              apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends openssh-client >/dev/null &&
+              pip install -q --no-cache-dir --require-hashes -r /src/deploy-requirements.txt &&
+              if ansible-playbook -i inventory/ "playbooks/$PLAYBOOK" --list-hosts | grep -q "hosts (0):"; then
+                echo "::error title=deploy::No hosts matched. The inventory does not carry this service."; exit 1;
+              fi &&
+              ansible-playbook -i inventory/ "playbooks/$PLAYBOOK" -e @/extra.json'
+
+      - name: Remove the staged secrets
+        if: always()
+        run: rm -f "$RUNNER_TEMP/lxc_ssh_key" "$RUNNER_TEMP/lxc_ssh_key.pub" "$RUNNER_TEMP/lxc_ssh_key-cert.pub" "$RUNNER_TEMP/extra.json" "$RUNNER_TEMP/vault.hdr" "$RUNNER_TEMP/sign.json" "$RUNNER_TEMP/signed.json"
