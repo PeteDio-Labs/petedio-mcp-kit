@@ -12,7 +12,10 @@
 const MARK = '[redacted]';
 
 // The `[A-Za-z0-9]*?` lets a camelCase name end in the word too: `accessToken`, `clientSecret`.
-const NAME = '(?:[A-Za-z0-9]+[_-])*[A-Za-z0-9]*?(?:token|secret|password|passwd|api[_-]?key|apikey|authorization|private[_-]?key|secret[_-]?key|ssh[_-]?key)';
+const NAME = '(?:[A-Za-z0-9]+[_-])*[A-Za-z0-9]*?(?:token|secret|password|passwd|api[_-]?key|apikey|authorization|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|ssh[_-]?key)';
+
+// A page or continuation token is a cursor, not a credential, and a caller needs it for the next page.
+const CURSOR = /(?:page|continuation)[_-]?token$/i;
 
 const PATTERNS: Array<[RegExp, string | ((...m: string[]) => string)]> = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, MARK],
@@ -27,8 +30,8 @@ const PATTERNS: Array<[RegExp, string | ((...m: string[]) => string)]> = [
   // A quoted value is redacted whole, spaces included. The name must END in a credential word,
   // so `token_count`, `tokenCount` and `tokens` stay readable. The value must be 8 or more characters and
   // not digits alone, so a count or a short word such as `present` is left alone.
-  [new RegExp(`\\b(${NAME})(["']?\\s*[:=]\\s*)(["'])(?!\\[redacted\\])[^"']{8,}\\3`, 'gi'), (_m, n, sep, q) => `${n}${sep}${q}${MARK}${q}`],
-  [new RegExp(`\\b(${NAME})(["']?\\s*[:=]\\s*)(?!\\[redacted\\])(?!\\d+\\b)[^\\s"',;}]{8,}`, 'gi'), (_m, n, sep) => `${n}${sep}${MARK}`],
+  [new RegExp(`\\b(${NAME})(["']?\\s*[:=]\\s*)(["'])(?!\\[redacted\\])[^"']{8,}\\3`, 'gi'), (m, n, sep, q) => (CURSOR.test(n!) ? m : `${n}${sep}${q}${MARK}${q}`)],
+  [new RegExp(`\\b(${NAME})(["']?\\s*[:=]\\s*)(?!\\[redacted\\])(?!\\d+\\b)[^\\s"',;}]{8,}`, 'gi'), (m, n, sep) => (CURSOR.test(n!) ? m : `${n}${sep}${MARK}`)],
 ];
 
 const SECRET_KEY = new RegExp(`^${NAME}$`, 'i');
@@ -57,7 +60,7 @@ export function redactDeep(value: unknown): { value: unknown; changed: boolean }
         Object.entries(v).map(([k, x]) => {
           // A secret-named field is redacted by its key. Once the object is serialized into a string, the
           // escaped `"password":"..."` pair no longer matches the patterns above.
-          if (typeof x === 'string' && SECRET_KEY.test(k) && x.length >= 4 && x !== MARK) {
+          if (typeof x === 'string' && SECRET_KEY.test(k) && !CURSOR.test(k) && x.length >= 4 && x !== MARK) {
             changed = true;
             return [k, MARK];
           }

@@ -21,3 +21,15 @@ describe('a camelCase name that ends in a credential word', () => {
     expect(redactDeep({ tokenizer: 'qwen-tokenizer' }).changed).toBe(false);
   });
 });
+
+describe('review: AWS secret access keys and page tokens', () => {
+  test.each([`secretAccessKey=${v}`, `AWS_SECRET_ACCESS_KEY=${v}`, `{"SecretAccessKey":"${v}"}`])('%s is redacted', (text) => {
+    expect(redact(text).text).not.toContain(v);
+  });
+  test('a page token stays usable', () => {
+    for (const key of ['nextPageToken', 'pageToken', 'continuationToken', 'next_page_token']) {
+      expect(redactDeep({ [key]: v }).changed).toBe(false);
+      expect(redact(`${key}=${v}`).changed).toBe(false);
+    }
+  });
+});
